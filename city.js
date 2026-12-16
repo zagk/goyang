@@ -63,6 +63,9 @@ const CAM_PAN_LIMIT = 170;
 const SHOP_LIST_PAGE = 120;
 const NPC_COUNT = 22;
 const CYCLIST_COUNT = 14;
+const MM_MIN = 120; // minimap width in CSS px
+const MM_MAX = 440;
+const MM_STORE_KEY = 'goyang:minimap-size';
 
 const PALETTES = [
   { wall: '#d6c09f', trim: '#bca583', glass: '#20304a' },
@@ -170,6 +173,8 @@ export function createCity({ onExit } = {}) {
     wpCancel: $('waypointCancel'),
     nearbyList: $('nearbyList'),
     minimap: $('minimap'),
+    minimapResize: $('minimapResize'),
+    wpGoBtn: $('wpGoBtn'),
     topBar: document.querySelector('.city-top'),
     minimapPanel: document.querySelector('.city-minimap'),
     nearbyPanel: document.querySelector('.city-nearby'),
@@ -251,6 +256,8 @@ export function createCity({ onExit } = {}) {
     started: false,
     npcs: null,
     cyclists: null,
+    minimapSize: null,
+    mmPing: null,
   };
 
   /* ------------------------------ collision ------------------------------ */
@@ -1830,23 +1837,46 @@ export function createCity({ onExit } = {}) {
     mmCtx.fill();
     mmCtx.restore();
 
-    // waypoint pulse
-    if (state.targetPoi) {
-      const t = state.targetPoi.anchor;
-      const tx = mx(t.x);
-      const ty = my(t.z);
-      const cat = CITY_CATS[state.targetPoi.cat] || CAT_FALLBACK;
+    // click-to-move ping ripple
+    if (state.mmPing) {
+      const age = now - state.mmPing.t0;
+      if (age > 700) {
+        state.mmPing = null;
+      } else {
+        const e = age / 700;
+        const gx = mx(state.mmPing.x);
+        const gy = my(state.mmPing.z);
+        mmCtx.beginPath();
+        mmCtx.arc(gx, gy, 4 + e * 24, 0, tau);
+        mmCtx.strokeStyle = `rgba(255, 210, 122, ${(1 - e).toFixed(3)})`;
+        mmCtx.lineWidth = 1 + 3 * (1 - e);
+        mmCtx.stroke();
+        mmCtx.beginPath();
+        mmCtx.arc(gx, gy, 4, 0, tau);
+        mmCtx.fillStyle = '#ffd27a';
+        mmCtx.fill();
+      }
+    }
+
+    // waypoint pulse (shop POI or custom address / road target)
+    const wp = activeTarget();
+    if (wp) {
+      const tx = mx(wp.x);
+      const ty = my(wp.z);
+      const wpColor = state.targetPoi
+        ? catOf(state.targetPoi).color
+        : (state.customTarget && state.customTarget.color) || '#ffd27a';
       const pulse = (now % 1400) / 1400;
       mmCtx.beginPath();
       mmCtx.arc(tx, ty, 4 + pulse * 12, 0, tau);
-      mmCtx.strokeStyle = cat.color;
+      mmCtx.strokeStyle = wpColor;
       mmCtx.globalAlpha = 1 - pulse;
       mmCtx.lineWidth = 2.5;
       mmCtx.stroke();
       mmCtx.globalAlpha = 1;
       mmCtx.beginPath();
       mmCtx.arc(tx, ty, 4.2, 0, tau);
-      mmCtx.fillStyle = cat.color;
+      mmCtx.fillStyle = wpColor;
       mmCtx.fill();
       mmCtx.strokeStyle = '#0b1120';
       mmCtx.lineWidth = 1.5;
@@ -1875,6 +1905,188 @@ export function createCity({ onExit } = {}) {
     mmCtx.lineWidth = 2;
     mmCtx.stroke();
     mmCtx.restore();
+  }
+
+  /* ------------------------------ minimap size & teleport ------------------ */
+
+  function mmMaxSize() {
+    const w = window.innerWidth || 1440;
+    const h = window.innerHeight || 900;
+    return Math.max(170, Math.min(MM_MAX, w - 16, h * 0.56));
+  }
+
+  function applyMinimapSize(size, save = true) {
+    if (!dom.minimapPanel) return;
+    if (size == null) {
+      dom.minimapPanel.style.removeProperty('--mm-size');
+      state.minimapSize = null;
+      if (save) {
+        try {
+          localStorage.removeItem(MM_STORE_KEY);
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      return;
+    }
+    const clamped = Math.round(clamp(size, MM_MIN, mmMaxSize()));
+    state.minimapSize = clamped;
+    dom.minimapPanel.style.setProperty('--mm-size', clamped + 'px');
+    if (save) {
+      try {
+        localStorage.setItem(MM_STORE_KEY, String(clamped));
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+
+  function restoreMinimapSize() {
+    try {
+      const raw = localStorage.getItem(MM_STORE_KEY);
+      if (!raw) return;
+      const v = parseFloat(raw);
+      if (Number.isFinite(v)) applyMinimapSize(v, false);
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Jumps the character to (x, z) — used by minimap clicks and the waypoint
+   * "바로이동" button. Building footprints are nudged to the nearest free spot;
+   * the camera snaps along (keeping the current viewing angle) to avoid a long
+   * fly-through across the city.
+   */
+  function teleportPlayerTo(x, z) {
+    const p = state.player;
+    let tx = clamp(x, state.bounds.minX + 9, state.bounds.maxX - 9);
+    let tz = clamp(z, state.bounds.minZ + 9, state.bounds.maxZ - 9);
+    if (collidesAt(tx, tz, PLAYER_RADIUS + 0.06)) {
+      let best = null;
+      let bestD = Infinity;
+      for (let r = 1.4; r <= 40; r += 1.4) {
+        for (let k = 0; k < 16; k++) {
+          const a = (k / 16) * tau + r * 0.41;
+          const nx = tx + Math.cos(a) * r;
+          const nz = tz + Math.sin(a) * r;
+          if (!inBounds(nx, nz, 9) || collidesAt(nx, nz, PLAYER_RADIUS + 0.06)) continue;
+          const dd = Math.hypot(nx - tx, nz - tz);
+          if (dd < bestD) {
+            bestD = dd;
+            best = { x: nx, z: nz };
+          }
+        }
+      }
+      if (best) {
+        tx = best.x;
+        tz = best.z;
+      }
+    }
+    p.x = tx;
+    p.z = tz;
+    p.y = 0;
+    p.vx = 0;
+    p.vz = 0;
+    p.vy = 0;
+    p.grounded = true;
+    state.camPan.x = 0;
+    state.camPan.z = 0;
+    state.camTarget.set(tx, 1.52, tz);
+    const cp = Math.cos(state.camPitch);
+    const sp = Math.sin(state.camPitch);
+    const ox = Math.sin(state.camYaw) * cp;
+    const oy = sp;
+    const oz = Math.cos(state.camYaw) * cp;
+    let dist = state.camDist;
+    for (let f = 1; f >= 0.2; f -= 0.08) {
+      const cx = tx + ox * state.camDist * f;
+      const cy = 1.52 + oy * state.camDist * f;
+      const cz = tz + oz * state.camDist * f;
+      if (cy > 0.75 && !buildingBlocking(cx, cz, cy - 0.25)) {
+        dist = state.camDist * f;
+        break;
+      }
+      dist = state.camDist * 0.2;
+    }
+    camera.position.set(tx + ox * dist, Math.max(0.75, 1.52 + oy * dist), tz + oz * dist);
+    camera.lookAt(state.camTarget);
+    state.mmPing = { x: tx, z: tz, t0: performance.now() };
+    updateCharacter(performance.now());
+    lastTime = performance.now();
+    updateSigns(true);
+    updateHud(1, performance.now());
+  }
+
+  function bindMinimapControls() {
+    const canvasEl = dom.minimap;
+    const handle = dom.minimapResize;
+    if (!canvasEl) return;
+
+    // Click / tap the minimap to jump straight to that spot.
+    canvasEl.addEventListener('click', (e) => {
+      if (!active || !minimapLayout) return;
+      const rect = canvasEl.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const px = ((e.clientX - rect.left) / rect.width) * minimapLayout.cw;
+      const py = ((e.clientY - rect.top) / rect.height) * minimapLayout.ch;
+      const wx = (px - minimapLayout.ox) / minimapLayout.scale;
+      const wz = (py - minimapLayout.oy) / minimapLayout.scale;
+      teleportPlayerTo(wx, wz);
+    });
+
+    if (!handle) return;
+    let drag = null;
+    const currentSize = () => {
+      if (state.minimapSize != null) return state.minimapSize;
+      const w = canvasEl.getBoundingClientRect().width;
+      return Math.round(w) || 184;
+    };
+    handle.addEventListener('pointerdown', (e) => {
+      if (!active) return;
+      e.preventDefault();
+      e.stopPropagation();
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, size: currentSize() };
+      try {
+        handle.setPointerCapture(e.pointerId);
+      } catch (err) {
+        /* ignore */
+      }
+      handle.classList.add('is-dragging');
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!drag || drag.id !== e.pointerId) return;
+      e.preventDefault();
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      applyMinimapSize(drag.size + (dx - dy) * 0.62, false);
+    });
+    const endDrag = (e) => {
+      if (!drag || drag.id !== e.pointerId) return;
+      drag = null;
+      handle.classList.remove('is-dragging');
+      if (state.minimapSize != null) applyMinimapSize(state.minimapSize, true);
+    };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+    // double click / double tap = reset to the responsive default size
+    handle.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      applyMinimapSize(null, true);
+    });
+    // keyboard: ←/↓ smaller, →/↑ bigger, Home or 0 = default
+    handle.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        applyMinimapSize(currentSize() + 20, true);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        applyMinimapSize(currentSize() - 20, true);
+      } else if (e.key === 'Home' || e.key === '0') {
+        e.preventDefault();
+        applyMinimapSize(null, true);
+      }
+    });
   }
 
   /* ------------------------------ UI: lists ------------------------------- */
@@ -2411,6 +2623,21 @@ export function createCity({ onExit } = {}) {
       renderShopList(false);
     });
     dom.wpCancel.addEventListener('click', clearWaypoint);
+    if (dom.wpGoBtn) {
+      // "바로이동" on the right side of the destination bar: teleport to the
+      // destination and count it as arrived.
+      dom.wpGoBtn.addEventListener('click', () => {
+        const t = activeTarget();
+        if (!t) return;
+        const name = t.name;
+        dom.wpGoBtn.blur();
+        teleportPlayerTo(t.x, t.z);
+        if (state.targetPoi || state.customTarget) {
+          clearWaypoint();
+          showToast(`도착! ${name}`);
+        }
+      });
+    }
     dom.exitBtn.addEventListener('click', () => {
       if (typeof onExit === 'function') onExit();
     });
@@ -2744,6 +2971,8 @@ export function createCity({ onExit } = {}) {
     const wantFov = camera.aspect < 0.8 ? 70 : 58;
     if (Math.abs(camera.fov - wantFov) > 0.01) camera.fov = wantFov;
     camera.updateProjectionMatrix();
+    // keep a user-resized minimap inside the new viewport bounds
+    if (state.minimapSize != null) applyMinimapSize(state.minimapSize, false);
   }
 
   function updatePlayer(dt) {
@@ -3146,6 +3375,7 @@ export function createCity({ onExit } = {}) {
     p.yaw = spawn.yaw;
     state.camPan.x = 0;
     state.camPan.z = 0;
+    state.mmPing = null;
     state.camYaw = spawn.yaw + Math.PI;
     const narrow = window.innerWidth < 700;
     state.camPitch = narrow ? 0.42 : 0.36;
@@ -3214,6 +3444,8 @@ export function createCity({ onExit } = {}) {
     bindCityEvents();
     bindSearchUI();
     bindTouchControls();
+    restoreMinimapSize();
+    bindMinimapControls();
 
     inited = true;
     if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {

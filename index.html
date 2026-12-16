@@ -164,13 +164,17 @@
         <span class="wp-dot" id="wpDot" aria-hidden="true"></span>
         <div class="wp-text"><small>목적지</small><strong id="wpName"></strong></div>
         <span class="wp-dist" id="wpDist"></span>
+        <button class="wp-go" id="wpGoBtn" type="button" title="목적지로 바로 이동" aria-label="목적지로 바로 이동">바로이동</button>
         <button class="wp-cancel" id="waypointCancel" type="button" aria-label="목적지 해제">×</button>
       </div>
 
-      <aside class="city-minimap glass" aria-label="일산 도심 미니맵">
+      <aside class="city-minimap glass" id="minimapPanel" aria-label="일산 도심 미니맵">
         <div class="minimap-frame">
-          <canvas id="minimap" width="320" height="300"></canvas>
+          <canvas id="minimap" width="320" height="300" title="클릭한 위치로 바로 이동" aria-label="미니맵. 클릭하거나 탭하면 그 위치로 바로 이동합니다."></canvas>
           <div class="minimap-label"><span>일산 도심</span><span class="minimap-n">N</span></div>
+          <button class="minimap-resize" id="minimapResize" type="button" aria-label="미니맵 크기 조절 — 드래그하거나 화살표 키, 더블클릭하면 기본 크기" title="드래그해서 크기 조절 · 더블클릭: 기본 크기">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 16L16 8M9.5 8H16v6.5M14.5 16H8V9.5"/></svg>
+          </button>
         </div>
         <p class="city-credit">가게·주소 © Kakao · 지도 © OpenStreetMap (ODbL)</p>
       </aside>
