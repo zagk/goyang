@@ -1,7 +1,8 @@
 /* ==========================================================================
-   도시 탐험 모드 — GTA-like third-person walkable city (라페스타 · 웨스턴돔)
-   Data: OpenStreetMap contributors (ODbL 1.0), pre-processed by
-   scripts/build_city.py into data/city.json.
+   도시 탐험 모드 — GTA-like third-person walkable city
+   (라페스타 · 웨스턴돔 · 정발산 · 대화동 일대)
+   Data: OpenStreetMap contributors (ODbL 1.0) + Kakao Local API place names
+   and addresses, pre-processed by scripts/build_city.py into data/city.json.
    ========================================================================== */
 
 import * as THREE from 'three';
@@ -18,9 +19,12 @@ export const CITY_CATS = {
   culture: { label: '문화·여가', color: '#ff5d6c' },
   finance: { label: '금융', color: '#b9c4d6' },
   stay: { label: '숙박', color: '#d6a77a' },
+  parking: { label: '주차장', color: '#8e9ab0' },
+  public: { label: '공공기관', color: '#2fd0b4' },
 };
-const CAT_ORDER = ['food', 'cafe', 'mart', 'fashion', 'life', 'health', 'culture', 'finance', 'stay'];
+const CAT_ORDER = ['food', 'cafe', 'mart', 'fashion', 'life', 'health', 'culture', 'finance', 'stay', 'parking', 'public'];
 const CAT_FALLBACK = { label: '기타', color: '#b0bac9' };
+const LABEL_FONT = '"Pretendard Variable", Pretendard, "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", sans-serif';
 
 /* ------------------------------ tuning ---------------------------------- */
 
@@ -47,9 +51,18 @@ const CAM_MAX_DIST = 27.0;
 const CAM_MIN_PITCH = 0.1;
 const CAM_MAX_PITCH = 1.18;
 const SUN_OFFSET = new THREE.Vector3(50, 108, 42);
-const PROPS_MAX_TREES = 460;
-const PROPS_MAX_LAMPS = 108;
-const PROPS_MAX_CARS = 24;
+const PROPS_MAX_TREES = 620;
+const PROPS_MAX_LAMPS = 130;
+const PROPS_MAX_CARS = 28;
+const SIGN_POOL = 56; // number of simultaneously rendered 3D signboards near the player
+const SIGN_RANGE = 60; // metres
+const LABEL_POOL = 38; // DOM label chips (recycled for nearby POIs / landmarks / target)
+const LABEL_POI_RANGE = 76;
+const POI_GRID_CELL = 32;
+const CAM_PAN_LIMIT = 170;
+const SHOP_LIST_PAGE = 120;
+const NPC_COUNT = 22;
+const CYCLIST_COUNT = 14;
 
 const PALETTES = [
   { wall: '#d6c09f', trim: '#bca583', glass: '#20304a' },
@@ -178,6 +191,7 @@ export function createCity({ onExit } = {}) {
     searchResults: $('citySearchResults'),
     shopSearchInput: $('shopSearchInput'),
     shopSearchClear: $('shopSearchClear'),
+    shopsMoreBtn: $('shopsMoreBtn'),
     toast: $('cityToast'),
   };
 
@@ -211,26 +225,32 @@ export function createCity({ onExit } = {}) {
     parts: null,
     targetPoi: null,
     customTarget: null,
-    dynLabel: null,
+    camPan: { x: 0, z: 0 },
     searchQuery: '',
     searchOpen: false,
     searchHits: [],
     searchActive: -1,
     searchDocs: null,
-    labels: [],
-    labelW: 0,
-    labelH: 0,
+    poiGrid: new Map(),
+    signSlots: [],
+    signCellKey: '',
+    labelSlots: [],
+    labelWidths: new Map(),
+    labelCtx: null,
     viewW: 1,
     viewH: 1,
     bounds: { minX: -1, maxX: 1, minZ: -1, maxZ: 1 },
     grid: new Map(),
     shopFilter: 'all',
+    shopListLimit: SHOP_LIST_PAGE,
+    renderedRows: [],
     nearSig: '',
-    nearRows: new Map(),
     panelOpen: false,
     uiTimer: 0,
     shopTimer: 0,
     started: false,
+    npcs: null,
+    cyclists: null,
   };
 
   /* ------------------------------ collision ------------------------------ */
@@ -617,6 +637,17 @@ export function createCity({ onExit } = {}) {
     const sideBuckets = PALETTES.map(() => ({ pos: [], nor: [], uv: [] }));
     const roofBuckets = ROOFS.map(() => ({ pos: [], nor: [] }));
 
+    // Unit box template used for rooftop penthouses, water tanks and antennas.
+    const unitBox = new THREE.BoxGeometry(1, 1, 1).toNonIndexed();
+    const boxPos = unitBox.attributes.position.array;
+    const boxNor = unitBox.attributes.normal.array;
+    const addRoofBox = (bucket, cx, cy, cz, sx, sy, sz) => {
+      for (let i = 0; i < boxPos.length; i += 3) {
+        bucket.pos.push(cx + boxPos[i] * sx, cy + boxPos[i + 1] * sy, cz + boxPos[i + 2] * sz);
+        bucket.nor.push(boxNor[i], boxNor[i + 1], boxNor[i + 2]);
+      }
+    };
+
     for (const b of data.buildings) {
       const shapes = [new THREE.Shape(b.outline.map(([x, z]) => new THREE.Vector2(x, -z)))];
       let geo;
@@ -653,7 +684,40 @@ export function createCity({ onExit } = {}) {
         }
       }
       geo.dispose();
+
+      // Rooftop clutter (stair/elevator penthouse, water tank, antenna) makes the
+      // skyline feel much more like a real city, especially for mid-rise villas.
+      const area = b.area || 0;
+      if (area >= 130 && b.height >= 12) {
+        const rnd = mulberry32(hashStr(b.id + ':roof'));
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (let k = 0; k < b.outline.length; k++) {
+          const ox = b.outline[k][0], oz = b.outline[k][1];
+          if (ox < minX) minX = ox;
+          if (ox > maxX) maxX = ox;
+          if (oz < minZ) minZ = oz;
+          if (oz > maxZ) maxZ = oz;
+        }
+        const bw = maxX - minX, bd = maxZ - minZ;
+        const bcx = (minX + maxX) / 2, bcz = (minZ + maxZ) / 2;
+        const count = b.height >= 34 ? 2 : 1;
+        for (let k = 0; k < count; k++) {
+          let sx = clamp(Math.sqrt(area) * (0.16 + rnd() * 0.16), 2.0, 12);
+          let sz = clamp(Math.sqrt(area) * (0.12 + rnd() * 0.13), 1.6, 9);
+          sx = Math.min(sx, bw * (k === 0 ? 0.44 : 0.28));
+          sz = Math.min(sz, bd * (k === 0 ? 0.44 : 0.28));
+          if (sx < 1.4 || sz < 1.4) continue;
+          const ox = (rnd() * 2 - 1) * Math.max(0, bw * 0.5 - sx * 0.5) * 0.5;
+          const oz = (rnd() * 2 - 1) * Math.max(0, bd * 0.5 - sz * 0.5) * 0.5;
+          const sy = b.height >= 34 ? 3.4 + rnd() * 1.8 : 2.2 + rnd() * 0.9;
+          addRoofBox(rb, bcx + ox, b.height + sy / 2, bcz + oz, sx, sy, sz);
+          if (k === 0 && b.height >= 42 && rnd() < 0.72) {
+            addRoofBox(rb, bcx + ox, b.height + sy + 2.6, bcz + oz, 0.28, 5.2, 0.28);
+          }
+        }
+      }
     }
+    unitBox.dispose();
 
     sideBuckets.forEach((b, i) => {
       if (!b.pos.length) return;
@@ -682,129 +746,171 @@ export function createCity({ onExit } = {}) {
     });
   }
 
+  /* ------------------------------ POI spatial grid ------------------------- */
+
+  function buildPoiGrid() {
+    state.poiGrid.clear();
+    for (let i = 0; i < data.pois.length; i++) {
+      const p = data.pois[i];
+      const ax = p.anchor && p.anchor.x != null ? p.anchor.x : p.x;
+      const az = p.anchor && p.anchor.z != null ? p.anchor.z : p.z;
+      p.ax = ax;
+      p.az = az;
+      const gx = Math.floor(ax / POI_GRID_CELL);
+      const gz = Math.floor(az / POI_GRID_CELL);
+      const key = (gx + 1024) * 4096 + (gz + 1024);
+      let list = state.poiGrid.get(key);
+      if (!list) {
+        list = [];
+        state.poiGrid.set(key, list);
+      }
+      list.push(p);
+    }
+  }
+
+  /** POIs whose label anchor lies within `radius` metres of (x, z). */
+  function nearbyPois(x, z, radius) {
+    const r = Math.ceil(radius / POI_GRID_CELL);
+    const gx = Math.floor(x / POI_GRID_CELL);
+    const gz = Math.floor(z / POI_GRID_CELL);
+    const maxD2 = radius * radius;
+    const out = [];
+    for (let ix = gx - r; ix <= gx + r; ix++) {
+      for (let iz = gz - r; iz <= gz + r; iz++) {
+        const list = state.poiGrid.get((ix + 1024) * 4096 + (iz + 1024));
+        if (!list) continue;
+        for (let k = 0; k < list.length; k++) {
+          const p = list[k];
+          const dx = p.ax - x;
+          const dz = p.az - z;
+          const d2 = dx * dx + dz * dz;
+          if (d2 <= maxD2) out.push({ p, d2 });
+        }
+      }
+    }
+    return out;
+  }
+
+  /* ------------------------------ dynamic 3D signs ------------------------- */
+
   /**
-   * Every named shop gets a real illuminated signboard with its name printed on
-   * it. All text is packed into one canvas atlas, so the whole set of signs is a
-   * single draw call.
+   * Thousands of Kakao places are mapped, so signboards are streamed instead of
+   * baked into one giant texture: a pool of sign meshes always displays the
+   * closest signed places around the player, each with its own small canvas
+   * texture painted on demand.
    */
-  function buildSigns() {
-    const signed = data.pois.filter((p) => p.sign);
-    if (!signed.length) return;
-
-    const ATLAS_W = 2048;
-    const ROW_H = 64;
-    const fontFor = (px) =>
-      `700 ${px}px "Pretendard Variable", Pretendard, "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", sans-serif`;
-
-    const measureCanvas = document.createElement('canvas');
-    const mctx = measureCanvas.getContext('2d');
-
-    // pass 1: measure text and pack cells into rows
-    let cursorX = 0;
-    let cursorY = 0;
-    const layout = [];
-    for (const p of signed) {
-      let fontPx = 36;
-      mctx.font = fontFor(fontPx);
-      let tw = mctx.measureText(p.name).width;
-      const maxText = 560;
-      if (tw > maxText) {
-        fontPx = Math.max(20, Math.floor((36 * maxText) / tw));
-        mctx.font = fontFor(fontPx);
-        tw = mctx.measureText(p.name).width;
-      }
-      const rw = Math.min(ATLAS_W, Math.ceil((tw + 48) / 4) * 4);
-      if (cursorX + rw > ATLAS_W) {
-        cursorX = 0;
-        cursorY += ROW_H;
-      }
-      layout.push({ p, rx: cursorX, ry: cursorY, rw, fontPx });
-      cursorX += rw;
+  function setupSigns() {
+    state.signSlots = [];
+    const geo = new THREE.PlaneGeometry(1, 1);
+    // Every slot keeps a fixed-size canvas (384 x 56). Short names simply draw
+    // into a narrower strip and texture.repeat trims the unused right side, so
+    // textures never need re-allocation while walking around.
+    for (let i = 0; i < SIGN_POOL; i++) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 384;
+      canvas.height = 56;
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      const mat = new THREE.MeshBasicMaterial({ map: tex });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      state.signSlots.push({ canvas, ctx: canvas.getContext('2d'), tex, mesh, lastId: '', wPx: 0 });
     }
-    const usedH = cursorY + ROW_H;
-    let ATLAS_H = 256;
-    while (ATLAS_H < usedH) ATLAS_H *= 2;
-    ATLAS_H = Math.min(ATLAS_H, 4096);
+  }
 
-    const atlas = document.createElement('canvas');
-    atlas.width = ATLAS_W;
-    atlas.height = ATLAS_H;
-    const ctx = atlas.getContext('2d');
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
+  const SIGN_CANVAS_W = 384;
 
-    const positions = [];
-    const normals = [];
-    const uvs = [];
-    const mat4 = new THREE.Matrix4();
-    const quat = new THREE.Quaternion();
-    const posV = new THREE.Vector3();
-    const one = new THREE.Vector3(1, 1, 1);
-    const axisY = new THREE.Vector3(0, 1, 0);
-
-    for (const L of layout) {
-      const p = L.p;
-      const s = p.sign;
-      const cat = catOf(p);
-
-      // draw the sign face into its atlas cell
-      ctx.fillStyle = cat.color;
-      ctx.fillRect(L.rx, L.ry, L.rw, ROW_H);
-      const grad = ctx.createLinearGradient(L.rx, L.ry, L.rx, L.ry + ROW_H);
-      grad.addColorStop(0, 'rgba(255,255,255,0.24)');
-      grad.addColorStop(0.5, 'rgba(255,255,255,0)');
-      grad.addColorStop(1, 'rgba(0,0,0,0.2)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(L.rx, L.ry, L.rw, ROW_H);
-      ctx.strokeStyle = 'rgba(8,12,24,0.4)';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(L.rx + 1.5, L.ry + 1.5, L.rw - 3, ROW_H - 3);
-      ctx.font = fontFor(L.fontPx);
-      ctx.fillStyle = '#0c1322';
-      ctx.fillText(p.name, L.rx + 24, L.ry + ROW_H / 2 + 2);
-
-      // build the plane and remap its UVs onto the atlas cell
-      const hM = 0.6;
-      const wM = hM * (L.rw / ROW_H);
-      const geo = new THREE.PlaneGeometry(wM, hM, 1, 1);
-      const u0 = L.rx / ATLAS_W;
-      const u1 = (L.rx + L.rw) / ATLAS_W;
-      const vTop = 1 - L.ry / ATLAS_H;
-      const vBottom = 1 - (L.ry + ROW_H) / ATLAS_H;
-      const uv = geo.attributes.uv;
-      for (let k = 0; k < uv.count; k++) {
-        uv.setXY(k, u0 + uv.getX(k) * (u1 - u0), vBottom + uv.getY(k) * (vTop - vBottom));
-      }
-      quat.setFromAxisAngle(axisY, Math.atan2(s.nx, s.nz));
-      posV.set(s.x + s.nx * 0.1, s.y, s.z + s.nz * 0.1);
-      mat4.compose(posV, quat, one);
-
-      // PlaneGeometry is indexed → flatten it before merging into one big buffer.
-      const flat = geo.toNonIndexed();
-      flat.applyMatrix4(mat4);
-      const gp = flat.attributes.position.array;
-      const gn = flat.attributes.normal.array;
-      const gu = flat.attributes.uv.array;
-      for (let k = 0; k < gp.length; k++) positions.push(gp[k]);
-      for (let k = 0; k < gn.length; k++) normals.push(gn[k]);
-      for (let k = 0; k < gu.length; k++) uvs.push(gu[k]);
-      flat.dispose();
-      geo.dispose();
+  function paintSign(slot, poi) {
+    const cat = catOf(poi);
+    const H = 56;
+    const baseFont = 28;
+    const g = slot.ctx;
+    g.font = `700 ${baseFont}px ${LABEL_FONT}`;
+    let tw = g.measureText(poi.name).width;
+    const maxText = 304;
+    let fontPx = baseFont;
+    if (tw > maxText) {
+      fontPx = Math.max(16, Math.floor((baseFont * maxText) / tw));
+      g.font = `700 ${fontPx}px ${LABEL_FONT}`;
+      tw = g.measureText(poi.name).width;
     }
+    const w = Math.max(64, Math.min(SIGN_CANVAS_W, Math.ceil((tw + 36) / 2) * 2));
+    g.clearRect(0, 0, SIGN_CANVAS_W, H);
+    g.fillStyle = cat.color;
+    g.fillRect(0, 0, w, H);
+    const grad = g.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, 'rgba(255,255,255,0.26)');
+    grad.addColorStop(0.5, 'rgba(255,255,255,0)');
+    grad.addColorStop(1, 'rgba(0,0,0,0.22)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, w, H);
+    g.strokeStyle = 'rgba(8,12,24,0.42)';
+    g.lineWidth = 3;
+    g.strokeRect(1.5, 1.5, w - 3, H - 3);
+    g.font = `700 ${fontPx}px ${LABEL_FONT}`;
+    g.fillStyle = '#0c1322';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(poi.name, w / 2, H / 2 + 2);
+    slot.tex.repeat.x = w / SIGN_CANVAS_W;
+    slot.tex.needsUpdate = true;
+    slot.wPx = w;
+  }
 
-    const tex = new THREE.CanvasTexture(atlas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-    tex.wrapS = THREE.ClampToEdgeWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex }));
-    mesh.frustumCulled = false;
-    scene.add(mesh);
+  function updateSigns(force = false) {
+    if (!state.signSlots.length) return;
+    const p = state.player;
+    const key = Math.floor(p.x / 26) + ':' + Math.floor(p.z / 26);
+    if (!force && key === state.signCellKey) return;
+    state.signCellKey = key;
+    const near = nearbyPois(p.x, p.z, SIGN_RANGE);
+    const signed = [];
+    for (let i = 0; i < near.length; i++) if (near[i].p.sign) signed.push(near[i]);
+    signed.sort((a, b) => a.d2 - b.d2);
+    const placed = [];
+    let slotIdx = 0;
+    for (let i = 0; i < signed.length && slotIdx < state.signSlots.length; i++) {
+      const poi = signed[i].p;
+      const s = poi.sign;
+      // Skip signs that would cover an already-placed signboard on the same facade.
+      const estW = Math.min(4.0, Math.max(0.95, poi.name.length * 0.24 + 0.75));
+      let clash = false;
+      for (let k = 0; k < placed.length; k++) {
+        const q = placed[k];
+        if (Math.abs(q.y - s.y) > 0.55) continue;
+        if (q.nx * s.nx + q.nz * s.nz < 0.55) continue;
+        const dx = q.x - s.x;
+        const dz = q.z - s.z;
+        const minD = (q.w + estW) * 0.48;
+        if (dx * dx + dz * dz < minD * minD) {
+          clash = true;
+          break;
+        }
+      }
+      if (clash) continue;
+      placed.push({ x: s.x, z: s.z, y: s.y, nx: s.nx, nz: s.nz, w: estW });
+      const slot = state.signSlots[slotIdx++];
+      if (slot.lastId !== poi.id) {
+        paintSign(slot, poi);
+        slot.lastId = poi.id;
+      }
+      const wM = 0.6 * (slot.wPx / 56);
+      placed[placed.length - 1].w = wM;
+      slot.mesh.scale.set(wM, 0.6, 1);
+      slot.mesh.position.set(s.x + s.nx * 0.12, s.y, s.z + s.nz * 0.12);
+      slot.mesh.rotation.y = Math.atan2(s.nx, s.nz);
+      slot.mesh.visible = true;
+    }
+    for (let i = slotIdx; i < state.signSlots.length; i++) {
+      const slot = state.signSlots[i];
+      if (slot.mesh.visible) slot.mesh.visible = false;
+      slot.lastId = '';
+    }
   }
 
   function buildProps() {
@@ -1055,12 +1161,16 @@ export function createCity({ onExit } = {}) {
 
   /* ------------------------------ NPC pedestrians ------------------------- */
 
-  function buildNpcs() {
-    const rnd = mulberry32(77107);
-    const start = data.start;
+  /** Builds walkable path polylines (cumulative lengths) for NPCs and cyclists. */
+  function collectWalkPaths() {
+    const anchors = [{ x: data.start.x, z: data.start.z }];
+    if (data.spawns) {
+      for (const key of Object.keys(data.spawns)) anchors.push({ x: data.spawns[key].x, z: data.spawns[key].z });
+    }
+    const allowed = ['living_street', 'pedestrian', 'footway', 'residential', 'service', 'cycleway', 'path', 'tertiary', 'secondary'];
     const paths = [];
     for (const road of data.roads) {
-      if (!['living_street', 'pedestrian', 'footway', 'residential'].includes(road.type)) continue;
+      if (!allowed.includes(road.type)) continue;
       const pts = road.pts;
       if (pts.length < 2) continue;
       const cum = [0];
@@ -1069,15 +1179,33 @@ export function createCity({ onExit } = {}) {
         total += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
         cum.push(total);
       }
-      if (total < 26) continue;
+      if (total < 20) continue;
       let d = Infinity;
-      for (const p of pts) d = Math.min(d, Math.hypot(p[0] - start.x, p[1] - start.z));
-      if (d > 330) continue;
-      paths.push({ pts, cum, total, d, width: road.width });
+      for (const p of pts) {
+        for (const a of anchors) {
+          const dd = Math.hypot(p[0] - a.x, p[1] - a.z);
+          if (dd < d) d = dd;
+        }
+      }
+      if (d > 430) continue;
+      paths.push({ pts, cum, total, d, width: road.width, type: road.type, cls: road.cls });
     }
-    paths.sort((a, b) => a.d - b.d);
-    const pool = paths.slice(0, 64);
-    if (!pool.length) return;
+    return paths;
+  }
+
+  function buildNpcs() {
+    const rnd = mulberry32(77107);
+    const paths = collectWalkPaths();
+    const pool = paths
+      .filter((p) => ['living_street', 'pedestrian', 'footway', 'residential'].includes(p.type) && p.total >= 26)
+      .map((p) => ({ p, k: p.d + (hashStr(p.pts[0][0].toFixed(1) + ',' + p.pts[0][1].toFixed(1)) % 300) }))
+      .sort((a, b) => a.k - b.k)
+      .slice(0, 90)
+      .map((x) => x.p);
+    if (!pool.length) {
+      state.npcs = [];
+      return;
+    }
 
     const presets = [
       { top: 0x3b82f6, pants: 0x1f2937, skin: 0xf1c27d, hair: 0x1f1612 },
@@ -1098,15 +1226,10 @@ export function createCity({ onExit } = {}) {
       head: new THREE.SphereGeometry(0.145, 10, 8),
       hair: new THREE.SphereGeometry(0.153, 10, 8, 0, tau, 0, Math.PI * 0.56),
     };
-    const N = 20;
     state.npcs = [];
-    const used = new Set();
+    const N = NPC_COUNT;
     for (let i = 0; i < N; i++) {
-      let pi = Math.floor(rnd() * Math.min(pool.length, 46));
-      let guard = 0;
-      while (used.has(pi) && guard++ < 20) pi = (pi + 7) % Math.min(pool.length, 46);
-      used.add(pi);
-      const path = pool[pi];
+      const path = pool[(i * 17 + 3) % pool.length];
       const preset = presets[i % presets.length];
       const mats = {
         top: new THREE.MeshStandardMaterial({ color: preset.top, roughness: 0.82 }),
@@ -1164,7 +1287,6 @@ export function createCity({ onExit } = {}) {
         lane: (rnd() * 2 - 1) * Math.min(1.4, path.width * 0.24),
         yaw: 0,
         phase: rnd() * tau,
-        scale,
       };
       npc.dir = npc.s > path.total * 0.5 ? -1 : 1;
       state.npcs.push(npc);
@@ -1219,6 +1341,218 @@ export function createCity({ onExit } = {}) {
       npc.armL.rotation.x = -sw * 0.72;
       npc.armR.rotation.x = sw * 0.72;
       npc.body.position.y = Math.abs(Math.cos(npc.phase)) * 0.035;
+    }
+  }
+
+  /* ------------------------------ cyclists -------------------------------- */
+
+  function buildCyclists() {
+    const rnd = mulberry32(52041);
+    const paths = collectWalkPaths();
+    const bikeTypes = ['cycleway', 'pedestrian', 'living_street', 'residential', 'service', 'secondary', 'tertiary', 'footway'];
+    const pool = paths
+      .filter((p) => bikeTypes.includes(p.type) && p.total >= 46 && p.total <= 1400)
+      .map((p) => ({ p, k: p.d + (hashStr(p.pts[0][0].toFixed(1) + '|' + p.pts[0][1].toFixed(1)) % 340) }))
+      .sort((a, b) => a.k - b.k)
+      .slice(0, 80)
+      .map((x) => x.p);
+    state.cyclists = [];
+    if (!pool.length) return;
+
+    const jersey = [0x2f7df6, 0xe8556f, 0x22b58b, 0xf7f7f7, 0xf2b93b, 0x8b5cf6, 0xff7a3d, 0x2dd4bf, 0xec4899, 0x84cc16];
+    const frameColors = [0xd94848, 0x2d6cdf, 0x2c3038, 0xf1f1f1, 0xf2b93b, 0x2aa78f, 0xe27a3a, 0x7c4dff];
+    const helmetColors = [0xffffff, 0xffd447, 0xff5d6c, 0x52b6ff, 0x2fb98f, 0x1d2330];
+
+    const wheelGeo = new THREE.TorusGeometry(0.33, 0.038, 8, 18);
+    wheelGeo.rotateY(Math.PI / 2); // ring in the YZ plane → rolls along +Z when spun around X
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x15171d, roughness: 0.85 });
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x9aa3b5, roughness: 0.35, metalness: 0.65 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1d2029, roughness: 0.7 });
+    const tubeGeoCache = new Map();
+    const tubeGeo = (len, r) => {
+      const key = len.toFixed(2) + ':' + r.toFixed(3);
+      let g = tubeGeoCache.get(key);
+      if (!g) {
+        g = new THREE.CylinderGeometry(r, r, len, 6, 1);
+        tubeGeoCache.set(key, g);
+      }
+      return g;
+    };
+    const _a = new THREE.Vector3();
+    const _b = new THREE.Vector3();
+    const _d = new THREE.Vector3();
+    const _q = new THREE.Quaternion();
+    const _up = new THREE.Vector3(0, 1, 0);
+    function tube(parent, ax, ay, az, bx, by, bz, r, mat) {
+      _d.set(bx - ax, by - ay, bz - az);
+      const len = _d.length();
+      const m = new THREE.Mesh(tubeGeo(len, r), mat);
+      m.position.set((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2);
+      _q.setFromUnitVectors(_up, _d.normalize());
+      m.quaternion.copy(_q);
+      m.castShadow = true;
+      parent.add(m);
+      return m;
+    }
+
+    const riderGeo = {
+      torso: new THREE.CapsuleGeometry(0.17, 0.3, 4, 8),
+      arm: new THREE.CapsuleGeometry(0.055, 0.34, 3, 6),
+      leg: new THREE.CapsuleGeometry(0.072, 0.48, 3, 6),
+      head: new THREE.SphereGeometry(0.14, 12, 10),
+      helmet: new THREE.SphereGeometry(0.158, 12, 8, 0, tau, 0, Math.PI * 0.56),
+      saddle: new THREE.BoxGeometry(0.15, 0.05, 0.3),
+    };
+
+    for (let i = 0; i < CYCLIST_COUNT; i++) {
+      const path = pool[(i * 13 + 5) % pool.length];
+      const jc = jersey[i % jersey.length];
+      const topMat = new THREE.MeshStandardMaterial({ color: jc, roughness: 0.8 });
+      const pantsMat = new THREE.MeshStandardMaterial({ color: 0x252b3d, roughness: 0.86 });
+      const skinMat = new THREE.MeshStandardMaterial({ color: 0xf0c08a, roughness: 0.76 });
+      const frameMat = new THREE.MeshStandardMaterial({ color: frameColors[i % frameColors.length], roughness: 0.42, metalness: 0.35 });
+      const helmetMat = new THREE.MeshStandardMaterial({ color: helmetColors[i % helmetColors.length], roughness: 0.45 });
+      const packMat = new THREE.MeshStandardMaterial({ color: [0x334155, 0x7c2d12, 0x1f4d3a, 0x3f3f46][i % 4], roughness: 0.85 });
+
+      const group = new THREE.Group();
+      const lean = new THREE.Group(); // slight tilt into turns / sway
+      group.add(lean);
+
+      // --- bicycle (forward = +Z) ---
+      const frontWheel = new THREE.Mesh(wheelGeo, tireMat);
+      frontWheel.position.set(0, 0.35, 0.6);
+      frontWheel.castShadow = true;
+      const rearWheel = new THREE.Mesh(wheelGeo, tireMat);
+      rearWheel.position.set(0, 0.35, -0.6);
+      rearWheel.castShadow = true;
+      lean.add(frontWheel, rearWheel);
+
+      // frame points
+      const R = [0, 0.35, -0.6]; // rear axle
+      const B = [0, 0.37, -0.06]; // bottom bracket
+      const S = [0, 1.0, -0.26]; // seat cluster
+      const H = [0, 1.0, 0.44]; // head tube top
+      const F = [0, 0.35, 0.6]; // front axle
+      tube(lean, ...R, ...B, 0.022, frameMat);
+      tube(lean, ...R, ...S, 0.02, frameMat);
+      tube(lean, ...B, ...S, 0.026, frameMat);
+      tube(lean, ...S, ...H, 0.026, frameMat);
+      tube(lean, ...B, ...H, 0.028, frameMat);
+      tube(lean, ...H, ...F, 0.022, frameMat);
+      tube(lean, 0, 1.0, 0.44, 0, 1.07, 0.48, 0.02, metalMat);
+      tube(lean, -0.27, 1.07, 0.48, 0.27, 1.07, 0.48, 0.02, darkMat); // handlebar
+      tube(lean, 0, 0.37, -0.06, 0.09, 0.52, -0.02, 0.014, metalMat); // crank arm
+      tube(lean, 0, 0.37, -0.06, -0.09, 0.22, -0.1, 0.014, metalMat);
+      tube(lean, 0, 1.0, -0.26, 0, 1.06, -0.3, 0.018, metalMat); // seat post
+      const saddle = new THREE.Mesh(riderGeo.saddle, darkMat);
+      saddle.position.set(0, 1.08, -0.3);
+      saddle.castShadow = true;
+      lean.add(saddle);
+      // front basket / rack box for a bit of character
+      if (i % 2 === 0) {
+        const basket = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.2, 0.24), new THREE.MeshStandardMaterial({ color: 0x5b6474, roughness: 0.7, metalness: 0.2 }));
+        basket.position.set(0, 0.92, 0.64);
+        basket.castShadow = true;
+        lean.add(basket);
+      }
+
+      // --- rider ---
+      const rider = new THREE.Group();
+      rider.position.set(0, 1.08, -0.22);
+      rider.rotation.x = 0.52; // lean toward the handlebar
+      lean.add(rider);
+      const torso = new THREE.Mesh(riderGeo.torso, topMat);
+      torso.position.y = 0.3;
+      torso.scale.set(1, 1, 0.74);
+      torso.castShadow = true;
+      rider.add(torso);
+      const pack = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.34, 0.14), packMat);
+      pack.position.set(0, 0.34, -0.2);
+      pack.castShadow = true;
+      rider.add(pack);
+      const head = new THREE.Mesh(riderGeo.head, skinMat);
+      head.position.y = 0.72;
+      head.castShadow = true;
+      rider.add(head);
+      const helmet = new THREE.Mesh(riderGeo.helmet, helmetMat);
+      helmet.position.set(0, 0.74, -0.005);
+      helmet.castShadow = true;
+      rider.add(helmet);
+
+      function makeRiderArm(side) {
+        const g = new THREE.Group();
+        g.position.set(0.19 * side, 0.5, 0.02);
+        const m = new THREE.Mesh(riderGeo.arm, topMat);
+        m.position.y = -0.2;
+        m.castShadow = true;
+        g.add(m);
+        // reach forward/down toward the handlebar
+        g.rotation.x = -1.25;
+        g.rotation.z = 0.16 * side;
+        rider.add(g);
+        return g;
+      }
+      const armL = makeRiderArm(1);
+      const armR = makeRiderArm(-1);
+
+      const legL = new THREE.Group();
+      legL.position.set(0.09, 0.02, 0);
+      const legMeshL = new THREE.Mesh(riderGeo.leg, pantsMat);
+      legMeshL.position.y = -0.3;
+      legMeshL.castShadow = true;
+      legL.add(legMeshL);
+      const legR = legL.clone();
+      legR.position.x = -0.09;
+      rider.add(legL, legR);
+
+      const scale = 0.95 + rnd() * 0.08;
+      group.scale.setScalar(scale);
+      scene.add(group);
+
+      const c = {
+        group, lean, frontWheel, rearWheel, rider, legL, legR, armL, armR,
+        pts: path.pts, cum: path.cum, total: path.total,
+        s: 3 + rnd() * Math.max(1, path.total - 6),
+        dir: rnd() < 0.5 ? 1 : -1,
+        speed: 4.2 + rnd() * 1.9,
+        lane: (rnd() < 0.5 ? 1 : -1) * clamp(path.width * 0.26, 0.7, 2.2),
+        yaw: 0,
+        phase: rnd() * tau,
+        sway: rnd() * tau,
+      };
+      c.dir = c.s > path.total * 0.5 ? -1 : 1;
+      state.cyclists.push(c);
+    }
+  }
+
+  function updateCyclists(dt) {
+    if (!state.cyclists) return;
+    for (const c of state.cyclists) {
+      c.s += c.dir * c.speed * dt;
+      if (c.s >= c.total) {
+        c.s = c.total;
+        c.dir = -1;
+      } else if (c.s <= 0) {
+        c.s = 0;
+        c.dir = 1;
+      }
+      npcPose(c, _npcPose);
+      c.group.position.set(_npcPose.x, LAYER.feet, _npcPose.z);
+      const targetYaw = Math.atan2(_npcPose.ux * c.dir, _npcPose.uz * c.dir);
+      c.yaw = dampAngle(c.yaw, targetYaw, 6, dt);
+      c.group.rotation.y = c.yaw;
+      // spinning wheels (rotation.x rolls the wheel torus along +Z)
+      const spin = (c.speed / 0.33) * dt;
+      c.frontWheel.rotation.x += spin;
+      c.rearWheel.rotation.x += spin;
+      // pedalling
+      c.phase += dt * c.speed * 2.1;
+      const pedal = Math.sin(c.phase) * 0.42;
+      c.legL.rotation.x = pedal;
+      c.legR.rotation.x = -pedal;
+      c.sway += dt * 1.7;
+      c.lean.rotation.z = Math.sin(c.sway) * 0.025;
+      c.rider.rotation.z = Math.sin(c.sway + 0.6) * 0.035;
     }
   }
 
@@ -1352,56 +1686,42 @@ export function createCity({ onExit } = {}) {
 
   /* ------------------------------ labels ---------------------------------- */
 
-  function createLabels() {
-    state.labels = [];
-    const frag = document.createDocumentFragment();
-    for (const l of data.landmarks) {
-      const el = document.createElement('div');
-      const isMajor = !['commercial', 'yes', 'office'].includes(l.kind);
-      el.className = 'shop-label is-landmark' + (isMajor ? ' is-major' : ' is-building');
-      const dot = document.createElement('i');
-      dot.setAttribute('aria-hidden', 'true');
-      const span = document.createElement('span');
-      span.textContent = l.name;
-      el.append(dot, span);
-      frag.appendChild(el);
-      state.labels.push({
-        el, type: 'landmark', major: isMajor, x: l.x, y: l.y, z: l.z,
-        poi: null, w: 0, h: 0, radius: isMajor ? 150 : 68,
-      });
-    }
-    for (const p of data.pois) {
+  /* ------------------------------ pooled DOM labels ------------------------ */
+
+  function setupLabels() {
+    state.labelSlots = [];
+    state.labelWidths.clear();
+    state.labelCtx = document.createElement('canvas').getContext('2d');
+    for (let i = 0; i < LABEL_POOL; i++) {
       const el = document.createElement('div');
       el.className = 'shop-label';
-      const cat = CITY_CATS[p.cat] || CAT_FALLBACK;
-      el.style.setProperty('--c', cat.color);
       const dot = document.createElement('i');
       dot.setAttribute('aria-hidden', 'true');
       const span = document.createElement('span');
-      span.textContent = p.name;
       el.append(dot, span);
-      frag.appendChild(el);
-      p.el = el;
-      state.labels.push({
-        el, type: 'poi', major: false, x: p.anchor.x, y: p.anchor.y, z: p.anchor.z,
-        poi: p, w: 0, h: 0, radius: 86,
-      });
+      dom.labels.appendChild(el);
+      state.labelSlots.push({ el, dot, span, sig: '', shown: false });
     }
-    dom.labels.appendChild(frag);
+  }
 
-    // A reusable floating label for non-shop targets chosen through search
-    // (addresses, roads, landmarks).
-    const dynEl = document.createElement('div');
-    dynEl.className = 'shop-label is-target is-dyn';
-    dynEl.style.setProperty('--c', '#ffd27a');
-    dom.labels.appendChild(dynEl);
-    state.dynLabel = { el: dynEl, type: 'dyn', major: true, x: 0, y: 0, z: 0, poi: null, w: 80, h: 22, radius: 0 };
-    state.labels.push(state.dynLabel);
-
-    for (const l of state.labels) {
-      l.w = l.el.offsetWidth || 80;
-      l.h = l.el.offsetHeight || 22;
-    }
+  function measureLabelWidth(text, kind) {
+    // kind: 'poi' | 'target' | 'major' | 'building' | 'custom'
+    let fontPx = 12;
+    let weight = 650;
+    let extra = 27; // dot 6 + gap 5 + padding 14 + border 2
+    if (kind === 'major') { fontPx = 12.5; weight = 700; extra = 23; }
+    else if (kind === 'building') { fontPx = 11; weight = 600; extra = 19; }
+    else if (kind === 'custom') { fontPx = 12; weight = 800; extra = 23; }
+    else if (kind === 'target') { fontPx = 12; weight = 800; extra = 27; }
+    const key = kind + '|' + text;
+    const cached = state.labelWidths.get(key);
+    if (cached != null) return cached;
+    const ctx = state.labelCtx;
+    ctx.font = `${weight} ${fontPx}px ${LABEL_FONT}`;
+    const w = Math.ceil(ctx.measureText(text).width) + extra;
+    if (state.labelWidths.size > 5000) state.labelWidths.clear();
+    state.labelWidths.set(key, w);
+    return w;
   }
 
   /* ------------------------------ minimap --------------------------------- */
@@ -1466,14 +1786,19 @@ export function createCity({ onExit } = {}) {
       g.fill();
     }
 
-    // POI dots
-    for (const p of data.pois) {
+    // POI dots (sampled so the small map stays readable with 10k+ places)
+    const keepCats = new Set(['parking', 'public', 'culture', 'stay']);
+    g.globalAlpha = 0.82;
+    for (let i = 0; i < data.pois.length; i++) {
+      const p = data.pois[i];
+      if (i % 8 !== 0 && !keepCats.has(p.cat)) continue;
       const cat = CITY_CATS[p.cat] || CAT_FALLBACK;
       g.beginPath();
-      g.arc(mx(p.x), my(p.z), 2.5, 0, tau);
+      g.arc(mx(p.x), my(p.z), 1.5, 0, tau);
       g.fillStyle = cat.color;
       g.fill();
     }
+    g.globalAlpha = 1;
 
     minimapStatic = off;
     mmCtx = canvasEl.getContext('2d');
@@ -1591,6 +1916,22 @@ export function createCity({ onExit } = {}) {
     return best;
   }
 
+  function shortAddressOf(road) {
+    return String(road || '').replace(/^(경기도|경기)\s+/, '').replace(/^고양시\s+/, '');
+  }
+
+  /** '경기 고양시 일산동구 정발산로 24' -> '정발산로|24' ('' when no house number). */
+  function roadKeyOf(road) {
+    if (!road) return '';
+    const toks = String(road).replace(/\([^)]*\)/g, ' ').trim().split(/\s+/).filter(Boolean);
+    if (toks.length < 2) return '';
+    const hn = toks[toks.length - 1];
+    if (!/^\d+(?:-\d+)?$/.test(hn)) return '';
+    const street = toks[toks.length - 2];
+    if (/^\d+(?:-\d+)?$/.test(street)) return '';
+    return compactText(street) + '|' + hn;
+  }
+
   /** One flat, pre-normalised index over shops, addresses, named roads and landmarks. */
   function buildSearchDocs() {
     if (state.searchDocs) return state.searchDocs;
@@ -1601,12 +1942,13 @@ export function createCity({ onExit } = {}) {
         type: 'shop',
         poi: p,
         name: p.name,
-        sub: cat.label,
+        sub: cat.label + (p.road ? ` · ${shortAddressOf(p.road)}` : ''),
         color: cat.color,
         x: p.anchor.x,
         y: p.anchor.y,
         z: p.anchor.z,
-        text: compactText(`${p.name} ${cat.label} ${p.cat} ${p.sub || ''}`),
+        k: roadKeyOf(p.road),
+        text: compactText(`${p.name} ${cat.label} ${p.cat} ${p.sub || ''} ${p.road || ''} ${p.jibun || ''}`),
         nameText: compactText(p.name),
       });
     }
@@ -1621,6 +1963,7 @@ export function createCity({ onExit } = {}) {
         x: a.x,
         y: 3.5,
         z: a.z,
+        k: compactText(a.s) + '|' + a.h,
         text: compactText(`${base} ${a.n} ${a.d} ${a.g} 고양시 일산 경기도`),
         nameText: compactText(base),
       });
@@ -1659,24 +2002,42 @@ export function createCity({ onExit } = {}) {
 
   /**
    * Matches every whitespace-separated token across shops, addresses, road names
-   * and landmarks. Results are ranked exact name → prefix → substring, then
-   * type (address, road, shop, place) and walking distance.
+   * and landmarks. Address-looking queries ("정발산로 24", "일산동구 정발산로 24")
+   * first match the exact road + house number key so that "240" or
+   * "정발산로24번길" don't pollute the results. Results are ranked exact name →
+   * prefix → substring, then type (address, road, shop, place) and distance.
    */
   function searchAll(query) {
     const raw = query.trim();
     if (!raw) return [];
-    const tokens = raw.split(/\s+/).filter(Boolean).map(compactText).filter(Boolean);
+    const rawToks = raw.replace(/\([^)]*\)/g, ' ').split(/\s+/).filter(Boolean);
+    const tokens = rawToks.map(compactText).filter(Boolean);
     if (!tokens.length) return [];
+    const numRegex = tokens.map((t) =>
+      /^\d+(?:-\d+)?$/.test(t) ? new RegExp('(^|[^0-9-])' + t.replace(/-/g, '\\-') + '(?=[^0-9-]|$)') : null
+    );
     const qc = compactText(raw);
+    let addrKey = '';
+    if (rawToks.length >= 2 && /^\d+(?:-\d+)?$/.test(rawToks[rawToks.length - 1])) {
+      const street = rawToks[rawToks.length - 2];
+      if (!/^\d+(?:-\d+)?$/.test(street)) addrKey = compactText(street) + '|' + rawToks[rawToks.length - 1];
+    }
     const px = state.player.x;
     const pz = state.player.z;
     const docs = buildSearchDocs();
+    let source = docs;
+    if (addrKey) {
+      const exact = [];
+      for (let i = 0; i < docs.length; i++) if (docs[i].k === addrKey) exact.push(docs[i]);
+      if (exact.length) source = exact;
+    }
     const out = [];
-    for (let i = 0; i < docs.length; i++) {
-      const doc = docs[i];
+    for (let i = 0; i < source.length; i++) {
+      const doc = source[i];
       let ok = true;
       for (let k = 0; k < tokens.length; k++) {
-        if (!doc.text.includes(tokens[k])) {
+        const hit = numRegex[k] ? numRegex[k].test(doc.text) : doc.text.includes(tokens[k]);
+        if (!hit) {
           ok = false;
           break;
         }
@@ -1744,6 +2105,7 @@ export function createCity({ onExit } = {}) {
     const all = searchAll(q);
     dom.shopFilters.hidden = true;
     dom.shopsList.hidden = true;
+    if (dom.shopsMoreBtn) dom.shopsMoreBtn.hidden = true;
     dom.shopsSearchResults.hidden = false;
     dom.shopsSearchResults.textContent = '';
     dom.shopsStatus.hidden = false;
@@ -1757,44 +2119,115 @@ export function createCity({ onExit } = {}) {
     dom.shopsEmpty.hidden = all.length !== 0;
   }
 
-  function updateShopVisibility() {
-    if (state.searchQuery.trim()) return; // unified search results are rendered separately
-    let visible = 0;
-    for (const row of state.shopRows.values()) {
-      const show = state.shopFilter === 'all' || row.dataset.cat === state.shopFilter;
-      row.classList.toggle('is-hidden', !show);
-      if (show) visible++;
+  function ensureSortedShopPois() {
+    if (state.sortedShopPois) return state.sortedShopPois;
+    state.sortedShopPois = [...data.pois].sort((a, b) => {
+      const ca = CAT_ORDER.indexOf(a.cat);
+      const cb = CAT_ORDER.indexOf(b.cat);
+      if (ca !== cb) return ca - cb;
+      return a.name.localeCompare(b.name, 'ko');
+    });
+    return state.sortedShopPois;
+  }
+
+  function createShopRow(p, frag) {
+    const cat = catOf(p);
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'shop-row';
+    row.dataset.id = p.id;
+    row.dataset.cat = p.cat;
+    row.style.setProperty('--c', cat.color);
+    const dot = document.createElement('i');
+    dot.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.className = 'shop-row-text';
+    const strong = document.createElement('strong');
+    strong.textContent = p.name;
+    const small = document.createElement('small');
+    small.textContent = cat.label;
+    text.append(strong, small);
+    const dist = document.createElement('span');
+    dist.className = 'shop-row-dist';
+    dist.textContent = fmtDist(Math.hypot(p.ax - state.player.x, p.az - state.player.z));
+    const arrow = document.createElement('span');
+    arrow.className = 'shop-row-go';
+    arrow.setAttribute('aria-hidden', 'true');
+    arrow.textContent = '→';
+    row.append(dot, text, dist, arrow);
+    row.classList.toggle('is-target', state.targetPoi === p);
+    row.addEventListener('click', () => {
+      closeSearchDropdown();
+      setWaypoint(p);
+      closeShopsPanel();
+      setShopQuery('');
+    });
+    state.renderedRows.push({ poi: p, row, distEl: dist });
+    frag.appendChild(row);
+  }
+
+  /** Renders the category shop list in pages (120 rows at a time) so 10k+ places stay fast. */
+  function renderShopList(reset) {
+    if (reset) {
+      state.shopListLimit = SHOP_LIST_PAGE;
+      dom.shopsList.scrollTop = 0;
     }
-    if (state.shopFilter === 'all') {
+    state.renderedRows = [];
+    dom.shopsList.textContent = '';
+    const sorted = ensureSortedShopPois();
+    const filter = state.shopFilter;
+    const frag = document.createDocumentFragment();
+    let count = 0;
+    let shown = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const p = sorted[i];
+      if (filter !== 'all' && p.cat !== filter) continue;
+      count++;
+      if (shown < state.shopListLimit) {
+        createShopRow(p, frag);
+        shown++;
+      }
+    }
+    dom.shopsList.appendChild(frag);
+    if (filter === 'all') {
       dom.shopsStatus.hidden = true;
       dom.shopsStatus.textContent = '';
     } else {
       dom.shopsStatus.hidden = false;
-      dom.shopsStatus.textContent = `${(CITY_CATS[state.shopFilter] || CAT_FALLBACK).label} ${visible}곳`;
+      dom.shopsStatus.textContent = `${(CITY_CATS[filter] || CAT_FALLBACK).label} ${count.toLocaleString('ko-KR')}곳`;
     }
-    dom.shopsEmpty.hidden = visible !== 0;
+    dom.shopsEmpty.hidden = count !== 0;
+    const remaining = count - shown;
+    dom.shopsMoreBtn.hidden = remaining <= 0;
+    if (remaining > 0) dom.shopsMoreBtn.textContent = `더 보기 (${remaining.toLocaleString('ko-KR')}곳 남음)`;
   }
 
-  /** Single source of truth for both search boxes (top bar + shop panel). */
-  function setShopQuery(value) {
-    state.searchQuery = value;
-    if (dom.searchInput && dom.searchInput.value !== value) dom.searchInput.value = value;
-    if (dom.shopSearchInput && dom.shopSearchInput.value !== value) dom.shopSearchInput.value = value;
-    if (dom.searchClear) dom.searchClear.hidden = !value;
-    if (dom.shopSearchClear) dom.shopSearchClear.hidden = !value;
-    const q = value.trim();
+  function refreshPanelSearchMode() {
+    const q = state.searchQuery.trim();
     if (q) {
+      dom.shopFilters.hidden = true;
+      dom.shopsList.hidden = true;
+      dom.shopsMoreBtn.hidden = true;
       renderPanelSearch(q);
     } else {
       dom.shopsSearchResults.hidden = true;
       dom.shopsSearchResults.textContent = '';
       dom.shopFilters.hidden = false;
       dom.shopsList.hidden = false;
-      updateShopVisibility();
+      dom.shopsEmpty.hidden = true;
+      renderShopList(true);
     }
-    if (state.searchOpen) renderTopResults();
   }
 
+  function setShopQuery(value) {
+    state.searchQuery = value;
+    if (dom.searchInput && dom.searchInput.value !== value) dom.searchInput.value = value;
+    if (dom.shopSearchInput && dom.shopSearchInput.value !== value) dom.shopSearchInput.value = value;
+    if (dom.searchClear) dom.searchClear.hidden = !value;
+    if (dom.shopSearchClear) dom.shopSearchClear.hidden = !value;
+    if (state.searchOpen) renderTopResults();
+    if (state.panelOpen || !value.trim()) refreshPanelSearchMode();
+  }
   function highlightSearchHit() {
     if (!dom.searchResults) return;
     const rows = dom.searchResults.querySelectorAll('.search-hit');
@@ -1940,11 +2373,10 @@ export function createCity({ onExit } = {}) {
   function setupCityUI() {
     dom.title.textContent = data.meta.title || '일산 도심 산책';
     dom.subtitle.textContent = data.meta.subtitle || '';
-    dom.shopBadge.textContent = String(data.pois.length);
-    dom.shopsTotal.textContent = `${data.pois.length}곳`;
-    if (dom.subtitle) dom.subtitle.textContent = data.meta.subtitle || '';
+    dom.shopBadge.textContent = data.pois.length.toLocaleString('ko-KR');
+    dom.shopsTotal.textContent = `${data.pois.length.toLocaleString('ko-KR')}곳`;
 
-    // ---- category filter chips + full list (sorted by category, then name) ----
+    // ---- category filter chips ----
     const counts = {};
     for (const p of data.pois) counts[p.cat] = (counts[p.cat] || 0) + 1;
 
@@ -1960,7 +2392,7 @@ export function createCity({ onExit } = {}) {
       const span = document.createElement('span');
       span.textContent = label;
       const b = document.createElement('b');
-      b.textContent = String(count);
+      b.textContent = count.toLocaleString('ko-KR');
       btn.append(dot, span, b);
       btn.addEventListener('click', () => applyShopFilter(key));
       return btn;
@@ -1972,58 +2404,12 @@ export function createCity({ onExit } = {}) {
       dom.shopFilters.appendChild(makeChip(cat, (CITY_CATS[cat] || CAT_FALLBACK).label, counts[cat]));
     }
 
-    const sorted = [...data.pois].sort((a, b) => {
-      const ca = CAT_ORDER.indexOf(a.cat);
-      const cb = CAT_ORDER.indexOf(b.cat);
-      if (ca !== cb) return ca - cb;
-      return a.name.localeCompare(b.name, 'ko');
-    });
-
-    state.shopRows = new Map();
-    for (const p of sorted) {
-      const cat = catOf(p);
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'shop-row';
-      row.dataset.id = p.id;
-      row.dataset.cat = p.cat;
-      row.style.setProperty('--c', cat.color);
-      const dot = document.createElement('i');
-      dot.setAttribute('aria-hidden', 'true');
-      const text = document.createElement('span');
-      text.className = 'shop-row-text';
-      const strong = document.createElement('strong');
-      strong.textContent = p.name;
-      const small = document.createElement('small');
-      small.textContent = cat.label;
-      text.append(strong, small);
-      const dist = document.createElement('span');
-      dist.className = 'shop-row-dist';
-      dist.textContent = '';
-      const arrow = document.createElement('span');
-      arrow.className = 'shop-row-go';
-      arrow.setAttribute('aria-hidden', 'true');
-      arrow.textContent = '→';
-      row.append(dot, text, dist, arrow);
-      row.addEventListener('click', () => {
-        closeSearchDropdown();
-        setWaypoint(p);
-        closeShopsPanel();
-        setShopQuery('');
-      });
-      p.row = row;
-      p.rowDist = dist;
-      p.rowSmall = small;
-      state.shopRows.set(p.id, row);
-      dom.shopsList.appendChild(row);
-    }
-
-    // ---- nearby panel rows ----
-    state.nearRows = new Map();
-
-    // ---- buttons ----
     dom.openShopsBtn.addEventListener('click', openShopsPanel);
     dom.shopsCloseBtn.addEventListener('click', closeShopsPanel);
+    dom.shopsMoreBtn.addEventListener('click', () => {
+      state.shopListLimit += SHOP_LIST_PAGE;
+      renderShopList(false);
+    });
     dom.wpCancel.addEventListener('click', clearWaypoint);
     dom.exitBtn.addEventListener('click', () => {
       if (typeof onExit === 'function') onExit();
@@ -2037,17 +2423,16 @@ export function createCity({ onExit } = {}) {
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
-    dom.shopsList.scrollTop = 0;
-    updateShopVisibility();
+    renderShopList(true);
   }
 
   function updateShopDistances() {
     const p = state.player;
-    for (const poi of data.pois) {
-      const d = Math.hypot(poi.anchor.x - p.x, poi.anchor.z - p.z);
-      poi._d = d;
-      if (poi.rowDist) poi.rowDist.textContent = fmtDist(d);
-      if (poi.row) poi.row.classList.toggle('is-target', state.targetPoi === poi);
+    for (let i = 0; i < state.renderedRows.length; i++) {
+      const r = state.renderedRows[i];
+      const d = Math.hypot(r.poi.ax - p.x, r.poi.az - p.z);
+      r.distEl.textContent = fmtDist(d);
+      r.row.classList.toggle('is-target', state.targetPoi === r.poi);
     }
   }
 
@@ -2057,16 +2442,8 @@ export function createCity({ onExit } = {}) {
     clearPressedTouch();
     closeSearchDropdown();
     if (dom.shopSearchInput) dom.shopSearchInput.value = state.searchQuery;
+    refreshPanelSearchMode();
     updateShopDistances();
-    if (state.searchQuery.trim()) {
-      renderPanelSearch(state.searchQuery.trim());
-    } else {
-      dom.shopsSearchResults.hidden = true;
-      dom.shopsSearchResults.textContent = '';
-      dom.shopFilters.hidden = false;
-      dom.shopsList.hidden = false;
-      updateShopVisibility();
-    }
     dom.shopsPanel.classList.add('is-open');
     dom.shopsPanel.setAttribute('aria-hidden', 'false');
     dom.openShopsBtn.setAttribute('aria-expanded', 'true');
@@ -2096,13 +2473,10 @@ export function createCity({ onExit } = {}) {
     beaconMats.gemMat.color.set(color);
   }
 
-  /** Destination set from a shop POI (uses that shop's own label + row highlight). */
+  /** Destination set from a shop POI (the label pool highlights its floating chip). */
   function setWaypoint(poi) {
-    if (state.targetPoi && state.targetPoi.el) state.targetPoi.el.classList.remove('is-target');
     state.customTarget = null;
-    if (state.dynLabel) state.dynLabel.el.classList.remove('is-visible');
     state.targetPoi = poi;
-    if (poi.el) poi.el.classList.add('is-target');
     const cat = catOf(poi);
     applyBeaconColor(cat.color);
     if (beacon) beacon.position.set(poi.anchor.x, 0, poi.anchor.z);
@@ -2142,7 +2516,6 @@ export function createCity({ onExit } = {}) {
 
   /** Destination set from an address, road, or landmark search result. */
   function setCustomTarget(res) {
-    if (state.targetPoi && state.targetPoi.el) state.targetPoi.el.classList.remove('is-target');
     state.targetPoi = null;
     const color = res.color || SEARCH_COLORS.address;
     const y = res.y ?? 3.5;
@@ -2150,16 +2523,6 @@ export function createCity({ onExit } = {}) {
     state.customTarget = { name: res.name, x: spot.x, y, z: spot.z, color };
     applyBeaconColor(color);
     if (beacon) beacon.position.set(spot.x, 0, spot.z);
-    const dyn = state.dynLabel;
-    if (dyn) {
-      dyn.el.textContent = res.name;
-      dyn.el.style.setProperty('--c', color);
-      dyn.x = spot.x;
-      dyn.y = y + 1.3;
-      dyn.z = spot.z;
-      dyn.w = dyn.el.offsetWidth || 80;
-      dyn.h = dyn.el.offsetHeight || 22;
-    }
     dom.wpDot.style.setProperty('--c', color);
     dom.wpName.textContent = res.name;
     dom.waypointBar.hidden = false;
@@ -2169,10 +2532,8 @@ export function createCity({ onExit } = {}) {
   }
 
   function clearWaypoint() {
-    if (state.targetPoi && state.targetPoi.el) state.targetPoi.el.classList.remove('is-target');
     state.targetPoi = null;
     state.customTarget = null;
-    if (state.dynLabel) state.dynLabel.el.classList.remove('is-visible');
     if (beacon) beacon.visible = false;
     dom.waypointBar.hidden = true;
     updateShopDistances();
@@ -2258,11 +2619,20 @@ export function createCity({ onExit } = {}) {
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', () => keys.clear());
 
+    // Right (or middle) mouse button held + drag = pan the view; left drag = orbit.
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('pointerdown', (e) => {
       if (!active) return;
-      dragState = { id: e.pointerId, x: e.clientX, y: e.clientY };
-      canvas.setPointerCapture(e.pointerId);
-      canvas.style.cursor = 'grabbing';
+      if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      e.preventDefault();
+      const pan = e.button === 2 || e.button === 1;
+      dragState = { id: e.pointerId, x: e.clientX, y: e.clientY, mode: pan ? 'pan' : 'rotate' };
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (err) {
+        /* ignore */
+      }
+      canvas.style.cursor = pan ? 'move' : 'grabbing';
     });
     canvas.addEventListener('pointermove', (e) => {
       if (!dragState || dragState.id !== e.pointerId) return;
@@ -2270,8 +2640,26 @@ export function createCity({ onExit } = {}) {
       const dy = e.clientY - dragState.y;
       dragState.x = e.clientX;
       dragState.y = e.clientY;
-      state.camYaw -= dx * 0.0048;
-      state.camPitch = clamp(state.camPitch + dy * 0.0034, CAM_MIN_PITCH, CAM_MAX_PITCH);
+      if (dragState.mode === 'pan') {
+        const sinY = Math.sin(state.camYaw);
+        const cosY = Math.cos(state.camYaw);
+        const rightX = cosY;
+        const rightZ = -sinY;
+        const fwdX = -sinY;
+        const fwdZ = -cosY;
+        const s = state.camDist * 0.0017;
+        // content follows the cursor: drag right → view moves left, drag down → view moves back
+        state.camPan.x += (-rightX * dx + fwdX * dy) * s;
+        state.camPan.z += (-rightZ * dx + fwdZ * dy) * s;
+        const len = Math.hypot(state.camPan.x, state.camPan.z);
+        if (len > CAM_PAN_LIMIT) {
+          state.camPan.x *= CAM_PAN_LIMIT / len;
+          state.camPan.z *= CAM_PAN_LIMIT / len;
+        }
+      } else {
+        state.camYaw -= dx * 0.0048;
+        state.camPitch = clamp(state.camPitch + dy * 0.0034, CAM_MIN_PITCH, CAM_MAX_PITCH);
+      }
     });
     const endDrag = (e) => {
       if (dragState && dragState.id === e.pointerId) {
@@ -2375,6 +2763,10 @@ export function createCity({ onExit } = {}) {
     if (ml > 0.001) {
       mx /= ml;
       mz /= ml;
+      // Walking recentres the camera on the character after a pan.
+      const rk = 1 - Math.exp(-dt * 3.6);
+      state.camPan.x -= state.camPan.x * rk;
+      state.camPan.z -= state.camPan.z * rk;
     }
     const maxSpeed = running ? RUN_SPEED : WALK_SPEED;
     const ak = 1 - Math.exp(-dt * (ml > 0.001 ? 13 : 17));
@@ -2458,7 +2850,7 @@ export function createCity({ onExit } = {}) {
 
   function updateCamera(dt) {
     const p = state.player;
-    _target.set(p.x, 1.52 + p.y * 0.55, p.z);
+    _target.set(p.x + state.camPan.x, 1.52 + p.y * 0.55, p.z + state.camPan.z);
     state.camTarget.lerp(_target, 1 - Math.exp(-dt * 12));
 
     const cp = Math.cos(state.camPitch);
@@ -2511,51 +2903,67 @@ export function createCity({ onExit } = {}) {
     return false;
   }
 
+  function labelKindOfMajor(kind) {
+    return !['commercial', 'yes', 'office'].includes(kind);
+  }
+
+  /**
+   * Renders floating name chips through a fixed pool of DOM elements. Only the
+   * closest POIs (spatial grid), nearby major landmarks, the current target and
+   * any destination label are considered each frame, so it scales to 10k+ shops.
+   */
   function updateLabelsCity() {
     const W = state.viewW;
     const H = state.viewH;
     const p = state.player;
     const cands = [];
+    const tgtPoi = state.targetPoi;
+    const tgtCustom = state.customTarget;
 
-    for (let i = 0; i < state.labels.length; i++) {
-      const l = state.labels[i];
-      if (l.type === 'dyn' && !state.customTarget) {
-        l.el.classList.remove('is-visible');
-        continue;
-      }
-      const isTarget =
-        (l.type === 'poi' && l.poi === state.targetPoi) || (l.type === 'dyn' && !!state.customTarget);
+    let tgtPoiAdded = false;
+    const near = nearbyPois(p.x, p.z, LABEL_POI_RANGE);
+    for (let i = 0; i < near.length; i++) {
+      const poi = near[i].p;
+      const isTarget = poi === tgtPoi;
+      if (isTarget) tgtPoiAdded = true;
+      const dist = Math.sqrt(near[i].d2);
+      cands.push({
+        kind: 'poi', x: poi.ax, y: poi.anchor.y, z: poi.az, isTarget,
+        pri: isTarget ? 1e9 : 600 - dist, text: poi.name, color: catOf(poi).color, dist,
+      });
+    }
+    if (tgtPoi && !tgtPoiAdded) {
+      cands.push({
+        kind: 'poi', x: tgtPoi.ax, y: tgtPoi.anchor.y, z: tgtPoi.az, isTarget: true,
+        pri: 1e9, text: tgtPoi.name, color: catOf(tgtPoi).color, dist: 0,
+      });
+    }
+    if (tgtCustom) {
+      cands.push({
+        kind: 'custom', x: tgtCustom.x, y: tgtCustom.y + 1.3, z: tgtCustom.z, isTarget: true,
+        pri: 1e9 + 1, text: tgtCustom.name, color: tgtCustom.color, dist: 0,
+      });
+    }
+
+    const lms = data.landmarks || [];
+    for (let i = 0; i < lms.length; i++) {
+      const l = lms[i];
       const dx = l.x - p.x;
       const dz = l.z - p.z;
       const d2 = dx * dx + dz * dz;
-      const r = l.radius;
-      if (!isTarget && d2 > r * r) continue;
-
-      _v.set(l.x, l.y, l.z).project(camera);
-      if (_v.z < -1 || _v.z > 1) continue;
-      const sx = (_v.x * 0.5 + 0.5) * W;
-      const sy = (-_v.y * 0.5 + 0.5) * H;
-      if (sx < -120 || sx > W + 120 || sy < -40 || sy > H + 60) continue;
-
+      const major = labelKindOfMajor(l.kind);
+      const r = major ? 155 : 74;
+      if (d2 > r * r) continue;
       const dist = Math.sqrt(d2);
-      if (!isTarget && l.type === 'poi') {
-        if (isOccluded(l.x, l.y, l.z)) continue;
-      } else if (!isTarget && !isOccluded(l.x, l.y, l.z)) {
-        // visible
-      } else if (!isTarget) {
-        continue;
-      }
-
-      let pri = 200 - Math.min(dist, 190);
-      if (l.type === 'landmark') pri = l.major ? 300 - Math.min(dist, 280) * 0.6 : 60 - Math.min(dist, 60) * 0.3;
-      if (isTarget) pri = 10000;
-      cands.push({ l, sx, sy, pri, isTarget });
+      cands.push({
+        kind: major ? 'major' : 'building', x: l.x, y: l.y, z: l.z, isTarget: false,
+        pri: major ? 530 - dist * 0.55 : 95 - dist * 0.4, text: l.name, dist,
+      });
     }
 
     cands.sort((a, b) => b.pri - a.pri);
     _placed.length = 0;
     _blocked.length = 0;
-    const MAX = 30;
 
     // HUD panels and controls reserve screen space; labels never draw under them.
     for (const el of [dom.topBar, dom.minimapPanel, dom.nearbyPanel, dom.hintBar, dom.touchPad, dom.touchActions, dom.waypointBar]) {
@@ -2566,16 +2974,28 @@ export function createCity({ onExit } = {}) {
       _blocked.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
     }
 
-    for (let i = 0; i < cands.length; i++) {
+    let used = 0;
+    let checked = 0;
+    for (let i = 0; i < cands.length && used < LABEL_POOL; i++) {
       const c = cands[i];
-      const l = c.l;
-      const w = l.w;
-      const h = l.h;
-      const left = c.sx - w / 2;
-      const right = c.sx + w / 2;
-      const top = c.sy - h - 4;
-      const bottom = c.sy - 4;
-      let ok = left >= 4 && right <= W - 4 && top >= 4 && bottom <= H - 56;
+      if (!c.isTarget) {
+        if (++checked > 92) break;
+      }
+      _v.set(c.x, c.y, c.z).project(camera);
+      if (_v.z > 1 || _v.z < -1) continue;
+      const sx = (_v.x * 0.5 + 0.5) * W;
+      const sy = (-_v.y * 0.5 + 0.5) * H;
+      if (sx < -140 || sx > W + 140 || sy < -50 || sy > H + 70) continue;
+      if (!c.isTarget && isOccluded(c.x, c.y, c.z)) continue;
+
+      const kind = c.kind === 'poi' ? (c.isTarget ? 'target' : 'poi') : c.kind === 'custom' ? 'custom' : c.kind;
+      const w = measureLabelWidth(c.text, kind);
+      const h = kind === 'building' ? 22 : 25;
+      const left = sx - w / 2;
+      const right = sx + w / 2;
+      const bottom = sy - 4;
+      const top = bottom - h;
+      let ok = left >= 4 && right <= W - 4 && top >= 4 && bottom <= H - 6;
       if (ok) {
         for (let k = 0; k < _blocked.length; k++) {
           const r = _blocked[k];
@@ -2585,25 +3005,34 @@ export function createCity({ onExit } = {}) {
           }
         }
       }
-      if (ok && !c.isTarget) {
-        if (_placed.length >= MAX) ok = false;
-        else {
-          for (let k = 0; k < _placed.length; k++) {
-            const r = _placed[k];
-            if (left < r.right + 4 && right > r.left - 4 && top < r.bottom + 3 && bottom > r.top - 3) {
-              ok = false;
-              break;
-            }
+      if (ok) {
+        for (let k = 0; k < _placed.length; k++) {
+          const r = _placed[k];
+          if (left < r.right + 4 && right > r.left - 4 && top < r.bottom + 3 && bottom > r.top - 3) {
+            ok = false;
+            break;
           }
         }
       }
-      if (ok) {
-        _placed.push({ left, top, right, bottom });
-        l.el.style.transform = `translate3d(${c.sx.toFixed(1)}px, ${bottom.toFixed(1)}px, 0) translate(-50%, -100%)`;
-        l.el.classList.add('is-visible');
-      } else {
-        l.el.classList.remove('is-visible');
+      if (!ok) continue;
+      _placed.push({ left, top, right, bottom });
+      const slot = state.labelSlots[used];
+      const sig = kind + '|' + (c.color || '') + '|' + (c.text || '');
+      if (slot.sig !== sig) {
+        slot.sig = sig;
+        slot.el.className =
+          'shop-label' +
+          (kind === 'major' ? ' is-landmark is-major' : kind === 'building' ? ' is-landmark is-building' :
+            kind === 'custom' ? ' is-target is-custom' : kind === 'target' ? ' is-target' : '');
+        if (c.color) slot.el.style.setProperty('--c', c.color);
+        slot.span.textContent = c.text;
       }
+      slot.el.style.transform = `translate3d(${sx.toFixed(1)}px, ${bottom.toFixed(1)}px, 0) translate(-50%, -100%)`;
+      slot.el.classList.add('is-visible');
+      used++;
+    }
+    for (let i = used; i < state.labelSlots.length; i++) {
+      if (state.labelSlots[i].el.classList.contains('is-visible')) state.labelSlots[i].el.classList.remove('is-visible');
     }
   }
 
@@ -2635,8 +3064,10 @@ export function createCity({ onExit } = {}) {
 
     updatePlayer(dt);
     updateNpcs(dt);
+    updateCyclists(dt);
     updateCharacter(now);
     updateCamera(dt);
+    updateSigns();
 
     if (beacon && beacon.visible && beaconMats) {
       const pulse = 0.5 + 0.5 * Math.sin(now * 0.004);
@@ -2698,8 +3129,58 @@ export function createCity({ onExit } = {}) {
     });
   }
 
+  function defaultSpawn() {
+    return { ...data.start, name: data.meta.title || '일산 도심 산책', gu: '' };
+  }
+
+  /** Teleports the player + camera to a spawn point (default start or a dong). */
+  function applySpawn(spawn, forDong = false) {
+    const p = state.player;
+    p.x = spawn.x;
+    p.z = spawn.z;
+    p.y = 0;
+    p.vx = 0;
+    p.vz = 0;
+    p.vy = 0;
+    p.grounded = true;
+    p.yaw = spawn.yaw;
+    state.camPan.x = 0;
+    state.camPan.z = 0;
+    state.camYaw = spawn.yaw + Math.PI;
+    const narrow = window.innerWidth < 700;
+    state.camPitch = narrow ? 0.42 : 0.36;
+    state.camDist = narrow ? 15.0 : 12.0;
+    if (narrow) state.camYaw -= 0.3; // turn toward the shop-fronted side of the street
+    state.camTarget.set(p.x, 1.52, p.z);
+    const cp = Math.cos(state.camPitch);
+    camera.position.set(
+      p.x + Math.sin(state.camYaw) * cp * state.camDist,
+      1.52 + Math.sin(state.camPitch) * state.camDist,
+      p.z + Math.cos(state.camYaw) * cp * state.camDist
+    );
+    camera.lookAt(state.camTarget);
+    clearWaypoint();
+    closeShopsPanel();
+    closeSearchDropdown();
+    state.signCellKey = '';
+    if (dom.title) {
+      if (forDong) {
+        dom.title.textContent = `${spawn.name} 산책`;
+        dom.subtitle.textContent = `${spawn.gu ? spawn.gu + ' ' : ''}${spawn.name} · 가게·주소 검색과 길 안내`;
+      } else {
+        dom.title.textContent = data.meta.title || '일산 도심 산책';
+        dom.subtitle.textContent = data.meta.subtitle || '';
+      }
+    }
+    updateCharacter(performance.now());
+    lastTime = performance.now();
+    updateHud(1, performance.now());
+    updateSigns(true);
+    state.started = true;
+  }
+
   async function initCity() {
-    dom.loadingText.textContent = '일산 도심을 만드는 중…';
+    dom.loadingText.textContent = '도시 데이터를 불러오는 중…';
     dom.loading.classList.remove('is-error');
     try {
       const res = await fetch(DATA_URL);
@@ -2720,53 +3201,55 @@ export function createCity({ onExit } = {}) {
     buildGround();
     buildGroundDetails();
     buildBuildings();
-    buildSigns();
+    buildPoiGrid();
+    setupSigns();
     buildProps();
     buildNpcs();
+    buildCyclists();
     buildCharacter();
     buildBeacon();
-    createLabels();
+    setupLabels();
     buildMinimap();
     setupCityUI();
     bindCityEvents();
     bindSearchUI();
     bindTouchControls();
 
-    // initial player + camera
-    const st = data.start;
-    const p = state.player;
-    p.x = st.x;
-    p.z = st.z;
-    p.yaw = st.yaw;
-    state.camYaw = st.yaw + Math.PI;
-    const narrow = window.innerWidth < 700;
-    state.camPitch = narrow ? 0.42 : 0.36;
-    state.camDist = narrow ? 15.0 : 12.0;
-    if (narrow) state.camYaw -= 0.3; // turn toward the shop-fronted side of the street
-    state.camTarget.set(p.x, 1.52, p.z);
-    const cp = Math.cos(state.camPitch);
-    camera.position.set(
-      p.x + Math.sin(state.camYaw) * cp * state.camDist,
-      1.52 + Math.sin(state.camPitch) * state.camDist,
-      p.z + Math.cos(state.camYaw) * cp * state.camDist
-    );
-    camera.lookAt(state.camTarget);
-    updateCharacter(performance.now());
-
     inited = true;
     if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
-      window.__city = { state, data, camera, scene, props: { trees: state.treeCount, lamps: state.lampCount, cars: state.carCount } };
+      window.__city = {
+        state, data, camera, scene,
+        props: {
+          trees: state.treeCount, lamps: state.lampCount, cars: state.carCount,
+          npcs: state.npcs ? state.npcs.length : 0, cyclists: state.cyclists ? state.cyclists.length : 0,
+        },
+      };
     }
+    applySpawn(defaultSpawn(), false);
     dom.loading.classList.add('is-hidden');
-    lastTime = performance.now();
-    updateHud(1, performance.now());
     requestAnimationFrame(tickCity);
   }
 
-  function enter() {
+  function enter(opts) {
     dom.root.setAttribute('aria-hidden', 'false');
     active = true;
     resetInput();
+    const spawnCode = opts && opts.spawnCode;
+    const afterReady = () => {
+      resizeCity();
+      if (spawnCode) {
+        const sp = data.spawns && data.spawns[spawnCode];
+        if (sp) {
+          applySpawn(sp, true);
+          showToast(`${sp.name}에서 시작합니다`);
+        } else {
+          applySpawn(defaultSpawn(), false);
+          showToast('선택한 지역은 도시 탐험 구역 밖이라 일산 도심에서 시작합니다');
+        }
+      } else if (!state.started) {
+        applySpawn(defaultSpawn(), false);
+      }
+    };
     if (!inited) {
       if (!initPromise) {
         initPromise = initCity().catch((err) => {
@@ -2775,21 +3258,21 @@ export function createCity({ onExit } = {}) {
         });
       }
       // (the error is surfaced below by the outer catch)
-      return initPromise.then(() => {
-        resizeCity();
-      }).catch((err) => {
+      return initPromise.then(afterReady).catch((err) => {
         console.error('[city] init failed', err);
         dom.loading.classList.add('is-error');
         dom.loadingText.textContent = `도시를 준비하지 못했어요.\n${err && err.message ? err.message : '다시 시도해 주세요.'}`;
       });
     }
-    resizeCity();
+    afterReady();
   }
 
   function exit() {
     active = false;
     resetInput();
     closeShopsPanel();
+    state.camPan.x = 0;
+    state.camPan.z = 0;
     if (state.searchQuery) setShopQuery('');
     if (dom.searchInput) dom.searchInput.blur();
     if (dom.shopSearchInput) dom.shopSearchInput.blur();

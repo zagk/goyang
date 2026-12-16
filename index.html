@@ -42,7 +42,7 @@
         <button class="drawer-close" id="drawerClose" type="button" aria-label="목록 닫기">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
-        <p class="lede">경계 데이터를 한 채씩 입체로 세운 인터랙티브 지도입니다. 행정동을 눌러 면적을 확인하거나, <strong>도시 탐험</strong>으로 일산 도심을 직접 걸어 보세요.</p>
+        <p class="lede">경계 데이터를 한 채씩 입체로 세운 인터랙티브 지도입니다. 행정동을 눌러 면적을 확인하거나, <strong>도시 탐험</strong>으로 일산 도심(라페스타·웨스턴돔·대화동)을 직접 걸어 보세요.</p>
       </div>
 
       <div class="stats" role="group" aria-label="고양시 요약">
@@ -103,8 +103,8 @@
       </div>
 
       <div class="hint glass" id="hint" aria-hidden="true">
-        <span class="hint-desktop">드래그로 회전 · 휠로 확대 · 행정동 클릭</span>
-        <span class="hint-touch">한 손가락 회전 · 두 손가락 확대 · 탭해서 선택</span>
+        <span class="hint-desktop">드래그로 회전 · 우클릭 드래그로 이동 · 휠로 확대 · 행정동 클릭</span>
+        <span class="hint-touch">한 손가락 회전 · 두 손가락 이동/확대 · 탭해서 선택</span>
       </div>
 
       <section class="detail-card glass" id="detailCard" aria-live="polite" aria-label="선택한 행정동 정보">
@@ -172,7 +172,7 @@
           <canvas id="minimap" width="320" height="300"></canvas>
           <div class="minimap-label"><span>일산 도심</span><span class="minimap-n">N</span></div>
         </div>
-        <p class="city-credit">© OpenStreetMap contributors · ODbL</p>
+        <p class="city-credit">가게·주소 © Kakao · 지도 © OpenStreetMap (ODbL)</p>
       </aside>
 
       <section class="city-nearby glass" aria-label="주변 가게">
@@ -184,7 +184,8 @@
         <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / 방향키 이동</span>
         <span><kbd>Shift</kbd> 달리기</span>
         <span><kbd>Space</kbd> 점프</span>
-        <span>드래그 카메라</span>
+        <span>드래그 회전</span>
+        <span>우클릭 드래그 이동</span>
         <span>휠 확대</span>
       </div>
 
@@ -209,7 +210,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
           </button>
         </header>
-        <p class="shops-note">OpenStreetMap에 이름이 등록된 곳들이에요. 검색하거나 목록에서 골라 목적지로 안내받으세요.</p>
+        <p class="shops-note">카카오맵과 OpenStreetMap에 등록된 가게·주소예요. 검색하거나 목록에서 골라 목적지로 안내받으세요.</p>
         <div class="shop-search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.2 4.2"/></svg>
           <input id="shopSearchInput" type="search" placeholder="가게·주소 검색 (예: 치과, 중앙로 1283)" autocomplete="off" spellcheck="false" aria-label="가게·주소 검색">
@@ -220,7 +221,8 @@
         <div class="shops-list" id="shopsList"></div>
         <div class="shops-list shops-results" id="shopsSearchResults" hidden></div>
         <p class="shops-empty" id="shopsEmpty" hidden>검색 결과가 없어요.<br>다른 검색어나 카테고리로 찾아보세요.</p>
-        <footer class="shops-foot">가게 이름 출처: © OpenStreetMap 기여자 (ODbL 1.0)</footer>
+        <button class="shops-more" id="shopsMoreBtn" type="button" hidden></button>
+        <footer class="shops-foot">가게·주소 출처: © Kakao Corp. · 지도: © OpenStreetMap contributors (ODbL 1.0)</footer>
       </aside>
 
       <div class="city-toast" id="cityToast" role="status" aria-live="polite"></div>

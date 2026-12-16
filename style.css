@@ -1399,6 +1399,16 @@ a:focus-visible {
   color: #0a1120;
 }
 
+.shop-label.is-custom i {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .city-credit {
+    max-width: 118px;
+  }
+}
+
 /* ---- top bar ---- */
 
 .city-top {
@@ -1832,13 +1842,16 @@ a:focus-visible {
 }
 
 .city-credit {
+  max-width: 184px;
   margin: 5px 0 0;
+  overflow: hidden;
   font-size: 8.5px;
   line-height: 1.3;
   letter-spacing: -0.01em;
   color: #7d8cab;
   text-align: center;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .minimap-frame {
@@ -2291,8 +2304,30 @@ a:focus-visible {
 .shop-filters[hidden],
 .shops-list[hidden],
 .shops-status[hidden],
-.shops-empty[hidden] {
+.shops-empty[hidden],
+.shops-more[hidden] {
   display: none !important;
+}
+
+.shops-more {
+  flex: none;
+  width: 100%;
+  margin: 2px 0 4px;
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #ffe1ac;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.shops-more:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.2);
 }
 
 .shops-empty {

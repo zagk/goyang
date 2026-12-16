@@ -996,7 +996,11 @@ function bindEvents() {
   });
 
   dom.detailClose.addEventListener('click', () => selectDong(null));
-  if (dom.detailCityBtn) dom.detailCityBtn.addEventListener('click', () => setMode('city'));
+  if (dom.detailCityBtn) {
+    dom.detailCityBtn.addEventListener('click', () =>
+      setMode('city', { spawnCode: state.selected ? state.selected.code : null })
+    );
+  }
 
   dom.resetBtn.addEventListener('click', goHome);
   dom.rotateBtn.addEventListener('click', toggleRotate);
@@ -1187,19 +1191,20 @@ function tick(now) {
 
 const city = createCity({ onExit: () => setMode('map') });
 
-function setMode(mode) {
+function setMode(mode, opts = {}) {
   if (state.mode === mode) return;
   state.mode = mode;
   if (mode === 'city') {
     closeDrawer();
-    selectDong(null);
+    // Keep any selected dong card alive so returning to the map restores it.
     setHovered(null, 'ui');
     hideTooltip();
     dom.app.dataset.mode = 'city';
     dom.sidebar.inert = true;
     dom.stage.setAttribute('aria-hidden', 'true');
-    if (dom.hint) dom.hint.setAttribute('aria-hidden', 'true');
-    city.enter();
+    // spawnCode is only sent when entering from a dong's detail card: the city
+    // then starts inside that dong (e.g. 대화동). The toolbar button resumes.
+    city.enter({ spawnCode: opts.spawnCode || null });
   } else {
     city.exit();
     dom.app.dataset.mode = 'map';
